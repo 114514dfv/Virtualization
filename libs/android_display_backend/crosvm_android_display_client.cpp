@@ -45,6 +45,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -593,7 +594,7 @@ private:
 
     template <typename T>
     T instanceProc(const char* name) {
-        return reinterpret_cast<T>(mHal->get_instance_proc_addr(mInstance, name));
+        return reinterpret_cast<T>(mGetInstanceProcAddr(mInstance, name));
     }
 
     template <typename T>
@@ -852,20 +853,61 @@ private:
             LOG(INFO) << "no display Vulkan blit driver configured; using CPU copy";
             return false;
         }
+        const char* loadedPath = configuredPath;
         mLibrary = dlopen(configuredPath, RTLD_NOW | RTLD_LOCAL);
         if (!mLibrary) {
-            LOG(ERROR) << "failed to load display Vulkan blit driver from " << configuredPath << ": "
-                       << dlerror();
-            return false;
+            const char* err = dlerror();
+            const std::string firstErr = err ? err : "unknown error";
+            // Android's linker namespace blocks direct dlopen of /vendor/lib64/hw/vulkan.*.so
+            // from processes in the system namespace; the platform Vulkan loader (libvulkan.so)
+            // bridges into the vendor HAL through sphal.
+            if (std::strncmp(configuredPath, "/vendor/", 8) == 0 ||
+                std::strncmp(configuredPath, "/odm/", 5) == 0) {
+                LOG(WARNING) << "failed to load display Vulkan HAL directly from "
+                             << configuredPath << " (" << firstErr
+                             << "); retrying via libvulkan.so";
+                loadedPath = "libvulkan.so";
+                mLibrary = dlopen(loadedPath, RTLD_NOW | RTLD_LOCAL);
+                if (!mLibrary) {
+                    const char* fallbackErr = dlerror();
+                    LOG(ERROR) << "failed to load display Vulkan blit driver from " << loadedPath
+                               << ": " << (fallbackErr ? fallbackErr : "unknown error");
+                    return false;
+                }
+            } else {
+                LOG(ERROR) << "failed to load display Vulkan blit driver from " << configuredPath
+                           << ": " << firstErr;
+                return false;
+            }
         }
-        LOG(INFO) << "Android display loading Vulkan blit driver from " << configuredPath;
+        LOG(INFO) << "Android display loading Vulkan blit driver from " << loadedPath;
 
-        auto* module = static_cast<HwModule*>(dlsym(mLibrary, "HMI"));
-        if (!module || !module->methods || !module->methods->open ||
-            module->methods->open(module, "vk0", reinterpret_cast<void**>(&mHal)) != 0 || !mHal ||
-            !mHal->create_instance || !mHal->get_instance_proc_addr) {
-            LOG(ERROR) << "invalid display Vulkan hwvulkan HMI";
-            return false;
+        PFN_vkCreateInstance createInstance = nullptr;
+        if (auto* module = static_cast<HwModule*>(dlsym(mLibrary, "HMI"))) {
+            if (!module->methods || !module->methods->open ||
+                module->methods->open(module, "vk0", reinterpret_cast<void**>(&mHal)) != 0 ||
+                !mHal || !mHal->create_instance || !mHal->get_instance_proc_addr) {
+                LOG(ERROR) << "invalid display Vulkan hwvulkan HMI";
+                return false;
+            }
+            createInstance = mHal->create_instance;
+            mGetInstanceProcAddr = mHal->get_instance_proc_addr;
+        } else {
+            mGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                    dlsym(mLibrary, "vkGetInstanceProcAddr"));
+            if (mGetInstanceProcAddr) {
+                createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+                        mGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
+            }
+            if (!createInstance) {
+                createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+                        dlsym(mLibrary, "vkCreateInstance"));
+            }
+            if (!createInstance || !mGetInstanceProcAddr) {
+                LOG(ERROR) << "display Vulkan library exports neither hwvulkan HMI nor "
+                              "vkGetInstanceProcAddr/vkCreateInstance";
+                return false;
+            }
         }
 
         VkApplicationInfo appInfo = {
@@ -880,7 +922,7 @@ private:
                 .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                 .pApplicationInfo = &appInfo,
         };
-        if (mHal->create_instance(&instanceInfo, nullptr, &mInstance) != VK_SUCCESS) return false;
+        if (createInstance(&instanceInfo, nullptr, &mInstance) != VK_SUCCESS) return false;
 
         auto enumeratePhysicalDevices =
                 instanceProc<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
@@ -1425,6 +1467,7 @@ private:
     int64_t mNextImportId = 1;
     std::unordered_map<int64_t, ImportedImage> mImports;
 
+    PFN_vkGetInstanceProcAddr mGetInstanceProcAddr = nullptr;
     PFN_vkGetDeviceProcAddr mGetDeviceProcAddr = nullptr;
     PFN_vkGetPhysicalDeviceProperties mGetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceFormatProperties2 mGetPhysicalDeviceFormatProperties2 = nullptr;
