@@ -38,12 +38,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iterator>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -219,8 +221,10 @@ public:
     int64_t importDmabuf(int fd, uint32_t offset, uint32_t stride, uint64_t modifier,
                          bool linearLayoutVerified, uint32_t width, uint32_t height,
                          uint32_t fourcc) {
+        const VkFormat sourceFormat = vkFormatFromDrmFourcc(fourcc);
         if (!mReady || fd < 0 || !width || !height ||
-            static_cast<uint64_t>(stride) < static_cast<uint64_t>(width) * 4) {
+            static_cast<uint64_t>(stride) <
+                    static_cast<uint64_t>(width) * bytesPerPixel(sourceFormat)) {
             return 0;
         }
         if (!linearLayoutVerified) {
@@ -233,7 +237,6 @@ public:
             return 0;
         }
 
-        VkFormat sourceFormat = vkFormatFromDrmFourcc(fourcc);
         if (sourceFormat == VK_FORMAT_UNDEFINED) {
             LOG(ERROR) << "unsupported display DRM fourcc 0x" << std::hex << fourcc;
             return 0;
@@ -625,9 +628,21 @@ private:
             case fourcc('X', 'B', '2', '4'):
             case fourcc('A', 'B', '2', '4'):
                 return VK_FORMAT_R8G8B8A8_UNORM;
+            // Half-float R, G, B, A: a macOS guest's WindowServer composes into 'RGhA' (the
+            // virtio-gpu format crosvm gives DRM_FORMAT_ABGR16161616F). The blit into the 8-bit
+            // destination converts it, values clamped to [0, 1] as the guest's own CPU copy
+            // (DroidVMDisplay's half-to-byte table) does. There is no 16-bit float format with red
+            // and blue exchanged, so blitSourceFourcc cannot swap it for the VNC sink.
+            case fourcc('X', 'B', '4', 'H'):
+            case fourcc('A', 'B', '4', 'H'):
+                return VK_FORMAT_R16G16B16A16_SFLOAT;
             default:
                 return VK_FORMAT_UNDEFINED;
         }
+    }
+
+    static uint32_t bytesPerPixel(VkFormat format) {
+        return format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
     }
 
     static uint32_t firstMemoryType(uint32_t bits) {
@@ -838,6 +853,23 @@ private:
                 VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
     }
 
+    bool deviceHasExtension(PFN_vkEnumerateDeviceExtensionProperties enumerateDeviceExtensionProperties,
+                            const char* name) {
+        uint32_t extensionCount = 0;
+        if (enumerateDeviceExtensionProperties(mPhysicalDevice, nullptr, &extensionCount, nullptr) !=
+            VK_SUCCESS) {
+            return false;
+        }
+        std::vector<VkExtensionProperties> extensions(extensionCount);
+        if (enumerateDeviceExtensionProperties(mPhysicalDevice, nullptr, &extensionCount,
+                                               extensions.data()) != VK_SUCCESS) {
+            return false;
+        }
+        return std::any_of(extensions.begin(), extensions.end(), [name](const auto& extension) {
+            return std::strcmp(extension.extensionName, name) == 0;
+        });
+    }
+
     bool initialize() {
         // The blit driver is any hwvulkan HAL that exposes the required extensions -- turnip, the
         // SoC's vendor driver, PanVK, ... -- so this is not turnip-specific. The chooser (the app's
@@ -1000,6 +1032,20 @@ private:
             extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
             extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
         }
+        // The blit is the display's scanout, so its queue asks for a high global priority where the
+        // driver offers one: on a GPU that runs the guest's rendering too, a default-priority blit
+        // waited in the same ringbuffer behind whatever the guest had queued since its frame (a
+        // benchmark's next 6 ms frame), and the frame was shown that much later. A driver that
+        // refuses the priority (VK_ERROR_NOT_PERMITTED) gets the queue without it.
+        VkDeviceQueueGlobalPriorityCreateInfoEXT globalPriority = {
+                .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
+                .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT,
+        };
+        if (deviceHasExtension(enumerateDeviceExtensionProperties,
+                               VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME)) {
+            queueInfo.pNext = &globalPriority;
+            extensions.push_back(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
+        }
         VkDeviceCreateInfo deviceInfo = {
                 .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                 .queueCreateInfoCount = 1,
@@ -1007,8 +1053,17 @@ private:
                 .enabledExtensionCount = static_cast<uint32_t>(extensions.size()),
                 .ppEnabledExtensionNames = extensions.data(),
         };
-        if (createDevice(mPhysicalDevice, &deviceInfo, nullptr, &mDevice) != VK_SUCCESS)
-            return false;
+        VkResult created = createDevice(mPhysicalDevice, &deviceInfo, nullptr, &mDevice);
+        if (created != VK_SUCCESS && queueInfo.pNext) {
+            LOG(WARNING) << "Android display blit queue without a high priority (" << created << ")";
+            queueInfo.pNext = nullptr;
+            extensions.pop_back();
+            deviceInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+            created = createDevice(mPhysicalDevice, &deviceInfo, nullptr, &mDevice);
+        } else if (created == VK_SUCCESS && queueInfo.pNext) {
+            LOG(INFO) << "Android display blit queue at high global priority";
+        }
+        if (created != VK_SUCCESS) return false;
 
 #define LOAD_DEVICE_PROC(member, name) member = deviceProc<decltype(member)>(name)
         LOAD_DEVICE_PROC(mDestroyDevice, "vkDestroyDevice");
@@ -1172,7 +1227,7 @@ private:
         // its natural unpadded width (stride/bpp) so the texture's WIDTH equals its PITCH/bpp; the
         // blit below still samples only the real [0,width) sub-rectangle, so this is a no-op for
         // unpadded widths (stride == width*bpp) and only widens the declared image for padded ones.
-        const uint32_t kBytesPerPixel = 4; // every fourcc vkFormatFromDrmFourcc accepts is 32-bpp
+        const uint32_t kBytesPerPixel = bytesPerPixel(format);
         uint32_t sourceImageWidth = imported.width;
         if ((stride % kBytesPerPixel) == 0 && stride / kBytesPerPixel > sourceImageWidth) {
             sourceImageWidth = stride / kBytesPerPixel;
@@ -1781,11 +1836,28 @@ struct H264CursorOverlay {
 // with a GPU source (a simplefb producer that fell back, a resource that failed to import), and
 // because a dequeued codec buffer has to be CPU-writable anyway for the cursor to be blended into
 // it. One dequeue/queue path, two ways to fill the buffer.
+// What an encoder is made with beyond its geometry and rate (android_video_enc_create). The
+// defaults are the VNC rung's encoder: AVC, every other key left to the component.
+struct VideoEncoderOptions {
+    const char* mime = kMimeTypeAvc;
+    // A MediaCodecInfo.CodecProfileLevel value; 0 leaves the component's default.
+    int32_t profile = 0;
+    // Microseconds after which the codec encodes the last frame again when no new one came; 0, never.
+    int64_t repeatPreviousFrameAfterUs = 0;
+    // -1 leaves the component's default; 0 is a stream without B-frames.
+    int32_t maxBFrames = -1;
+    // Hold no frames back: realtime priority, a latency of one frame, the vendor's low-latency mode.
+    bool lowLatency = false;
+    // The codec's top operating point rather than clocks planned for the declared frame rate.
+    bool maxOperatingRate = false;
+};
+
 class H264EncoderSession {
 public:
     static std::unique_ptr<H264EncoderSession> Open(uint32_t width, uint32_t height,
                                                     int32_t bitrateBps, int32_t frameRate,
-                                                    int32_t iFrameIntervalSecs) {
+                                                    int32_t iFrameIntervalSecs,
+                                                    const VideoEncoderOptions& options = {}) {
         auto& media = MediaCodecLib::GetInstance();
         if (!media.IsSupported()) {
             LOG(ERROR) << "H.264 side channel: no media NDK on this device";
@@ -1813,17 +1885,31 @@ public:
         }
         auto formatGuard = android::base::make_scope_guard(
                 [&] { media.AMediaFormat_delete(format); });
-        media.AMediaFormat_setString(format, kFormatKeyMime, kMimeTypeAvc);
+        media.AMediaFormat_setString(format, kFormatKeyMime, options.mime);
         media.AMediaFormat_setInt32(format, kFormatKeyWidth, static_cast<int32_t>(width));
         media.AMediaFormat_setInt32(format, kFormatKeyHeight, static_cast<int32_t>(height));
         media.AMediaFormat_setInt32(format, kFormatKeyColorFormat, kColorFormatSurface);
         media.AMediaFormat_setInt32(format, kFormatKeyBitRate, bitrateBps);
         media.AMediaFormat_setInt32(format, kFormatKeyFrameRate, frameRate);
         media.AMediaFormat_setInt32(format, kFormatKeyIFrameInterval, iFrameIntervalSecs);
+        if (options.profile) media.AMediaFormat_setInt32(format, kFormatKeyProfile, options.profile);
+        if (options.maxBFrames >= 0)
+            media.AMediaFormat_setInt32(format, kFormatKeyMaxBFrames, options.maxBFrames);
+        if (options.repeatPreviousFrameAfterUs > 0 && media.AMediaFormat_setInt64)
+            media.AMediaFormat_setInt64(format, kFormatKeyRepeatPreviousFrameAfter,
+                                        options.repeatPreviousFrameAfterUs);
+        if (options.lowLatency) {
+            media.AMediaFormat_setInt32(format, kFormatKeyPriority, 0);  // realtime
+            media.AMediaFormat_setInt32(format, kFormatKeyLatency, 1);
+            media.AMediaFormat_setInt32(format, kFormatKeyQtiEncLowLatency, 1);
+        }
+        // MediaFormat.KEY_OPERATING_RATE: Short.MAX_VALUE asks for the fastest the codec runs.
+        if (options.maxOperatingRate)
+            media.AMediaFormat_setInt32(format, kFormatKeyOperatingRate, 32767);
 
-        session->mCodec = media.AMediaCodec_createEncoderByType(kMimeTypeAvc);
+        session->mCodec = media.AMediaCodec_createEncoderByType(options.mime);
         if (!session->mCodec) {
-            LOG(ERROR) << "H.264 side channel: no encoder for " << kMimeTypeAvc;
+            LOG(ERROR) << "H.264 side channel: no encoder for " << options.mime;
             return nullptr;
         }
         media_status_t status = media.AMediaCodec_configure(session->mCodec, format,
@@ -1858,9 +1944,10 @@ public:
                 media.AMediaCodec_releaseName(session->mCodec, name);
             }
         }
-        LOG(INFO) << "H.264 side channel: encoder \"" << codecName << "\" up for " << width << "x"
-                  << height << " @ " << bitrateBps << " bps, " << frameRate << " fps, IDR every "
-                  << iFrameIntervalSecs << "s";
+        session->mCodecName = codecName;
+        LOG(INFO) << "H.264 side channel: encoder \"" << codecName << "\" (" << options.mime
+                  << ") up for " << width << "x" << height << " @ " << bitrateBps << " bps, "
+                  << frameRate << " fps, IDR every " << iFrameIntervalSecs << "s";
         return session;
     }
 
@@ -1882,6 +1969,20 @@ public:
 
     uint32_t width() const { return mWidth; }
     uint32_t height() const { return mHeight; }
+
+    // The component's name, or "?" where the platform could not say.
+    const std::string& codecName() const { return mCodecName; }
+
+    // Retarget the running encoder. False where the component refused.
+    bool setBitrate(int32_t bitrateBps) {
+        auto& media = MediaCodecLib::GetInstance();
+        AMediaFormat* params = media.AMediaFormat_new();
+        if (!params) return false;
+        media.AMediaFormat_setInt32(params, kFormatKeyVideoBitrate, bitrateBps);
+        media_status_t status = media.AMediaCodec_setParameters(mCodec, params);
+        media.AMediaFormat_delete(params);
+        return status == AMEDIA_OK;
+    }
 
     // Ask the encoder for an IDR at the next opportunity.
     //
@@ -2277,6 +2378,7 @@ private:
     uint64_t mQueuedFrames = 0;
     std::mutex mCodecConfigMutex;
     std::vector<uint8_t> mCodecConfig;
+    std::string mCodecName = "?";
 };
 
 class SinkANativeWindow_Buffer {
@@ -2407,6 +2509,26 @@ public:
         return mNativeSurface != nullptr;
     }
 
+    // How the compositor is to turn every picture queued from now on (an ANATIVEWINDOW_TRANSFORM_*
+    // value, 0 for none): the presenter rotates the guest's display without the guest knowing. The
+    // buffers keep the guest's size; a 90/270 degree transform makes the picture as wide as they
+    // are tall, so the presenter sizes its Surface that way. Held across windows; each new window
+    // gets it in prepareNativeWindowLocked().
+    Result<void> setBufferTransform(int32_t transform) {
+        // Any combination of the horizontal and vertical flips and the 90 degree rotation.
+        if (transform < 0 || transform > 7) {
+            return Error() << "invalid buffer transform " << transform;
+        }
+        std::lock_guard lk(mSurfaceMutex);
+        if (mBufferTransform != transform) {
+            LOG(INFO) << "display surface " << mName << " buffer transform " << mBufferTransform
+                      << " -> " << transform;
+            mBufferTransform = transform;
+            mAppliedBufferTransform = -1;
+        }
+        return {};
+    }
+
     Result<void> configure(uint32_t width, uint32_t height) {
         std::unique_lock lk(mSurfaceMutex);
 
@@ -2432,6 +2554,13 @@ public:
     void waitForNativeSurface() {
         std::unique_lock lk(mSurfaceMutex);
         mNativeSurfaceReady.wait(lk, [this] { return mNativeSurface != nullptr; });
+    }
+
+    // The buffer lock() hands out while no window is attached: somewhere to write a frame that is
+    // not going to be shown.
+    void sinkBuffer(ANativeWindow_Buffer* out_buffer) {
+        std::lock_guard lk(mSurfaceMutex);
+        *out_buffer = mSinkBuffer;
     }
 
     Result<void> lock(ANativeWindow_Buffer* out_buffer) {
@@ -2465,6 +2594,7 @@ public:
     Result<int> flip(VulkanDisplayBridge& bridge, int64_t importId) {
         ScopedTrace trace("crosvm_display.flip");
         std::unique_lock lk(mSurfaceMutex);
+        mLastFlipImport = importId;
 
         Surface* surface = mNativeSurface.get();
         if (surface == nullptr) {
@@ -2642,9 +2772,27 @@ public:
         }
         sc.ASurfaceTransaction_setBuffer(transaction, mSurfaceControl, ahb,
                                          -1 /* acquire_fence_fd */);
+        sc.ASurfaceTransaction_setBufferTransform(transaction, mSurfaceControl, mBufferTransform);
         sc.ASurfaceTransaction_apply(transaction);
         sc.ASurfaceTransaction_delete(transaction);
         return {};
+    }
+
+    // The source of the last flip (a VulkanDisplayBridge import), for redrawing it into a Surface
+    // the app attaches later; 0 once that import is released.
+    int64_t lastFlipImport() {
+        std::lock_guard lk(mSurfaceMutex);
+        return mLastFlipImport;
+    }
+
+    void forgetFlipImport(int64_t importId) {
+        std::lock_guard lk(mSurfaceMutex);
+        if (mLastFlipImport == importId) mLastFlipImport = 0;
+    }
+
+    bool hasSavedFrame() {
+        std::lock_guard lk(mSurfaceMutex);
+        return mSavedFrameValid;
     }
 
     // Saves the last frame drawn
@@ -2710,6 +2858,7 @@ private:
         mNativeSurface = nullptr;
         mNativeSurfaceNeedsConfiguring = true;
         mGpuUsageConfigured = false;
+        mAppliedBufferTransform = -1;
         mLastBufferValid = false;
         if (hadSurface) ++mNativeSurfaceGeneration;
     }
@@ -2770,6 +2919,10 @@ private:
             mConnectedNativeWindowApi = 0;
             mGpuUsageConfigured = false;
             mNativeSurfaceNeedsConfiguring = true;
+            // Surface::disconnect drops the buffer transform with the geometry: without this, the
+            // first switch between the blit and the CPU copy left a turned picture unturned (a
+            // portrait guest buffer stretched over the landscape Surface the presenter sized).
+            mAppliedBufferTransform = -1;
         }
         if (mConnectedNativeWindowApi == 0) {
             int result = native_window_api_connect(anw, requestedApi);
@@ -2810,6 +2963,13 @@ private:
             mNativeSurfaceNeedsConfiguring = false;
         }
 
+        if (mAppliedBufferTransform != mBufferTransform) {
+            if (ANativeWindow_setBuffersTransform(anw, mBufferTransform) != 0) {
+                return Error() << "Failed to set buffer transform " << mBufferTransform;
+            }
+            mAppliedBufferTransform = mBufferTransform;
+        }
+
         if (gpu && !mGpuUsageConfigured) {
             constexpr uint64_t kGpuUsage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                     AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
@@ -2838,6 +2998,10 @@ private:
     ASurfaceControl* mSurfaceControl = nullptr;
     std::condition_variable mNativeSurfaceReady;
     bool mNativeSurfaceNeedsConfiguring = true;
+    // The transform the presenter asked for (setBufferTransform), and the one the current window
+    // carries (-1: none set on it yet).
+    int32_t mBufferTransform = 0;
+    int32_t mAppliedBufferTransform = -1;
     int mConnectedNativeWindowApi = 0;
     bool mGpuUsageConfigured = false;
     // Whether the connected producer currently runs with a zero dequeue timeout (GPU path).
@@ -2862,6 +3026,7 @@ private:
     // this is drawn to the physical screen until the VM starts to emit actual frames.
     SinkANativeWindow_Buffer mSavedFrameBuffer;
     bool mSavedFrameValid = false;
+    int64_t mLastFlipImport = 0;
 
     struct Rect {
         uint32_t width = 0;
@@ -2885,11 +3050,20 @@ public:
 
     ndk::ScopedAStatus setSurface(Surface* surface, bool forCursor) override {
         getSurface(forCursor).setNativeSurface(surface);
+        if (!forCursor) noteConsumerArrived();
         return ::ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus removeSurface(bool forCursor) override {
         getSurface(forCursor).removeSurface();
+        return ::ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setSurfaceTransform(int32_t transform, bool forCursor) override {
+        if (auto ret = getSurface(forCursor).setBufferTransform(transform); !ret.ok()) {
+            return ::ndk::ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
+                                                                      ret.error().message().c_str());
+        }
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -2909,6 +3083,21 @@ public:
     }
 
     ndk::ScopedAStatus drawSavedFrameForSurface(bool forCursor) override {
+        // A Vulkan blit (flip) writes the window's buffers itself and leaves no CPU frame to save:
+        // the app brought back from the background showed black until the guest drew again, which
+        // a guest that redraws only what changes may not do for a long while. Its last source is
+        // drawn again instead.
+        //
+        // Either way the frame drawn here may be stale: crosvm skips building frames while no
+        // Surface is attached. Waking it AFTER the redraw has the current frame land on top of the
+        // stale one rather than under it.
+        auto wake = android::base::make_scope_guard([&] {
+            if (!forCursor) noteConsumerArrived();
+        });
+        if (!getSurface(forCursor).hasSavedFrame() && mRedrawLastFlip) {
+            mRedrawLastFlip(forCursor);
+            return ::ndk::ScopedAStatus::ok();
+        }
         if (auto ret = getSurface(forCursor).drawSavedFrame(); !ret.ok()) {
             std::string msg = std::format("Failed to draw saved frame: {}", ret.error().message());
             return ::ndk::ScopedAStatus(
@@ -2936,11 +3125,59 @@ public:
         }
     }
 
+    void setRedrawLastFlip(std::function<void(bool)> redraw) { mRedrawLastFlip = std::move(redraw); }
+
+    // crosvm's wake-up for "a consumer arrived": an eventfd it owns, written whenever the app
+    // attaches the scanout Surface or asks for its saved frame. crosvm skips frames while nobody
+    // watches, and a guest that has gone idle never flushes again, so without this the arriving
+    // viewer would see whatever was last presented. -1 clears it; the context does that before
+    // crosvm closes the fd, and the mutex keeps a write from racing the clear.
+    void setConsumerEventFd(int fd) {
+        std::lock_guard lk(mConsumerEventMutex);
+        mConsumerEventFd = fd;
+    }
+    uint64_t consumerGeneration() const {
+        return mConsumerGeneration.load(std::memory_order_acquire);
+    }
+    void noteConsumerArrived() {
+        mConsumerGeneration.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard lk(mConsumerEventMutex);
+        if (mConsumerEventFd >= 0) {
+            uint64_t one = 1;
+            (void)!write(mConsumerEventFd, &one, sizeof(one));
+        }
+    }
+
+    // A screen's boot fallback (a "#boot" context, see AndroidDisplayContext) presents only while
+    // its primary producer has not presented for kPrimaryHoldNs: the guest's own scanout, once it
+    // exists, owns the window, and the fallback comes back if that scanout goes quiet for good.
+    static constexpr int64_t kPrimaryHoldNs = 2'000'000'000;
+    static int64_t nowNs() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+    }
+    void notePrimaryPresent() { mPrimaryPresentNs.store(nowNs(), std::memory_order_relaxed); }
+    bool primaryActive() const {
+        int64_t last = mPrimaryPresentNs.load(std::memory_order_relaxed);
+        return last != 0 && nowNs() - last < kPrimaryHoldNs;
+    }
+
 private:
     AndroidDisplaySurface mScanout{"scanout"};
     AndroidDisplaySurface mCursor{"cursor"};
     ndk::ScopedFileDescriptor mCursorStream;
+    std::function<void(bool)> mRedrawLastFlip;
+    std::atomic<int64_t> mPrimaryPresentNs{0};
+    std::mutex mConsumerEventMutex;
+    int mConsumerEventFd = -1;
+    std::atomic<uint64_t> mConsumerGeneration{0};
 };
+
+// The display services of this process by name: a second context for a name (a "#boot" one) shares
+// the service the app's window was handed to rather than registering another the app never sees.
+std::mutex gDisplayServicesMutex;
+std::unordered_map<std::string, std::shared_ptr<DisplayService>> gDisplayServices;
 
 } // namespace
 
@@ -2957,14 +3194,45 @@ struct AndroidDisplayContext {
     ErrorCallback error_callback;
     DisplayPath display_path = DisplayPath::kUnknown;
     std::unique_ptr<VulkanDisplayBridge> vulkan_display;
+    // crosvm's display thread makes, imports into, flips and releases the bridge; a binder thread
+    // redraws the last flip into a Surface the app attaches (drawSavedFrameForSurface), and a
+    // failed flip destroys the bridge (fallbackToCpu). Recursive: a flip that fails falls back
+    // with the lock held.
+    std::recursive_mutex bridge_mutex;
+    // "NAME#boot": the boot fallback of the screen of service NAME (crosvm's simplefb bridge, when
+    // the simplefb screen has no exporter of its own): it draws on the CPU path into that screen's
+    // window while the screen's own producer is not presenting, and its frames are dropped otherwise.
+    bool boot = false;
+    bool bootFrameDropped = false;
 
     AndroidDisplayContext(const char* service_name, ErrorCallback cb) : error_callback(cb) {
-        if (!envFlagEnabled("CROSVM_ANDROID_DISPLAY_VULKAN_BLIT", true)) {
+        std::string name(service_name);
+        static constexpr std::string_view kBootSuffix = "#boot";
+        if (name.size() > kBootSuffix.size() && name.ends_with(kBootSuffix)) {
+            name.resize(name.size() - kBootSuffix.size());
+            boot = true;
+        }
+        if (boot) {
+            display_path = DisplayPath::kCpu; // the screen's own producer has the Vulkan bridge
+            LOG(INFO) << "Android display boot fallback for '" << name << "' (CPU path)";
+        } else if (!envFlagEnabled("CROSVM_ANDROID_DISPLAY_VULKAN_BLIT", true)) {
             display_path = DisplayPath::kCpu;
             LOG(INFO) << "Android display path forced to CPU by feature flag";
         } else {
             LOG(INFO) << "Android display path is unprobed";
         }
+        std::lock_guard servicesLock(gDisplayServicesMutex);
+        if (auto found = gDisplayServices.find(name); found != gDisplayServices.end()) {
+            this->disp_service = found->second;
+            // Whichever context came first registered the service; the redraw belongs to the
+            // screen's own producer (the one with the Vulkan bridge), never to its boot fallback.
+            if (!boot) {
+                found->second->setRedrawLastFlip(
+                        [this](bool forCursor) { redrawLastFlip(forCursor); });
+            }
+            return;
+        }
+        service_name = name.c_str();
         auto disp_service = ::ndk::SharedRefBase::make<DisplayService>();
 
         // Register the DisplayService directly to the service manager under `service_name`
@@ -2985,11 +3253,46 @@ struct AndroidDisplayContext {
         }
 
         this->disp_service = disp_service;
+        gDisplayServices[name] = disp_service;
+        if (!boot) {
+            disp_service->setRedrawLastFlip([this](bool forCursor) { redrawLastFlip(forCursor); });
+        }
     }
 
-    ~AndroidDisplayContext() = default;
+    // Whether this context's frame is to be dropped: a boot fallback's while the primary presents.
+    bool dropBootFrame() const { return boot && disp_service && disp_service->primaryActive(); }
+    void notePresent() {
+        if (!boot && disp_service) disp_service->notePrimaryPresent();
+    }
+
+    // drawSavedFrameForSurface on the Vulkan path: the last flipped source into the Surface the app
+    // has just attached. A failure is only logged: the next guest frame draws as before.
+    void redrawLastFlip(bool forCursor) {
+        std::lock_guard lk(bridge_mutex);
+        AndroidDisplaySurface& surface = disp_service->getSurface(forCursor);
+        const int64_t importId = surface.lastFlipImport();
+        if (!importId || !vulkan_display || !vulkanDisplayActive()) return;
+        auto ret = surface.flip(*vulkan_display, importId);
+        if (!ret.ok()) {
+            LOG(WARNING) << "display surface " << surface.name()
+                         << " could not redraw its last frame: " << ret.error();
+            return;
+        }
+        if (*ret >= 0) close(*ret);
+        LOG(INFO) << "display surface " << surface.name() << " redrew its last frame";
+    }
+
+    ~AndroidDisplayContext() {
+        // The service outlives this context (other contexts of the name, the service manager):
+        // its redraw must not call into a context that is gone.
+        if (!boot && disp_service) {
+            disp_service->setRedrawLastFlip(nullptr);
+            disp_service->setConsumerEventFd(-1);
+        }
+    }
 
     VulkanDisplayBridge* getVulkanDisplay() {
+        std::lock_guard lk(bridge_mutex);
         if (display_path == DisplayPath::kCpu) return nullptr;
         if (display_path == DisplayPath::kUnknown) {
             vulkan_display = std::make_unique<VulkanDisplayBridge>();
@@ -3007,6 +3310,7 @@ struct AndroidDisplayContext {
     bool vulkanDisplayActive() const { return display_path == DisplayPath::kVulkanBlit; }
 
     void fallbackToCpu(const char* reason) {
+        std::lock_guard lk(bridge_mutex);
         if (display_path == DisplayPath::kCpu) return;
         display_path = DisplayPath::kCpu;
         LOG(WARNING) << "Android display falling back to CPU for this process: " << reason;
@@ -3074,6 +3378,11 @@ extern "C" bool get_android_surface_buffer(struct AndroidDisplayContext* ctx,
         return false;
     }
 
+    ctx->bootFrameDropped = ctx->dropBootFrame();
+    if (ctx->bootFrameDropped) {
+        surface->sinkBuffer(out_buffer);
+        return true;
+    }
     auto ret = surface->lock(out_buffer);
     if (!ret.ok()) {
         ctx->errorf("Failed to lock surface %s: %s", surface->name().c_str(),
@@ -3109,6 +3418,11 @@ extern "C" void post_android_surface_buffer(struct AndroidDisplayContext* ctx,
         return;
     }
 
+    if (ctx->bootFrameDropped) {
+        ctx->bootFrameDropped = false;
+        return;
+    }
+    ctx->notePresent();
     auto ret = surface->unlockAndPost();
     if (!ret.ok()) {
         ctx->errorf("Failed to unlock and post for surface %s: %s", surface->name().c_str(),
@@ -3145,6 +3459,7 @@ extern "C" int64_t android_display_import_dmabuf(struct AndroidDisplayContext* c
                   << std::dec << " linear_verified=" << linearLayoutVerified << " size=" << width
                   << "x" << height;
     }
+    std::lock_guard lk(ctx->bridge_mutex);
     VulkanDisplayBridge* bridge = ctx->getVulkanDisplay();
     if (!bridge) return 0;
     int64_t importId = bridge->importDmabuf(fd, offset, stride, modifier, linearLayoutVerified,
@@ -3174,13 +3489,32 @@ extern "C" bool android_display_is_vulkan_blit_available(struct AndroidDisplayCo
 // A caller is entitled to skip building the frame on a false, so this must never block or wait: the
 // answer is the current state, and a consumer that arrives a moment later is seen by the next call.
 extern "C" bool android_display_has_consumer(struct AndroidDisplayContext* ctx) {
-    if (ctx == nullptr || ctx->disp_service == nullptr) return false;
+    if (ctx == nullptr || ctx->disp_service == nullptr || ctx->dropBootFrame()) return false;
     return ctx->disp_service->getSurface(/* forCursor= */ false).hasNativeSurface();
+}
+
+// Only the screen's own producer is woken: a "#boot" context presents on a timer and needs no help.
+extern "C" void android_display_set_consumer_event(struct AndroidDisplayContext* ctx, int fd) {
+    if (ctx == nullptr || ctx->boot || ctx->disp_service == nullptr) return;
+    ctx->disp_service->setConsumerEventFd(fd);
+}
+
+// Moves every time the app attaches the scanout Surface or redraws its saved frame: each of those
+// is a viewer arriving, and the bool above cannot show one that arrives while it is already true.
+extern "C" uint64_t android_display_consumer_generation(struct AndroidDisplayContext* ctx) {
+    if (ctx == nullptr || ctx->disp_service == nullptr) return 0;
+    return ctx->disp_service->consumerGeneration();
 }
 
 extern "C" void android_display_release_import(struct AndroidDisplayContext* ctx,
                                                int64_t rawHandle) {
-    if (!ctx || !ctx->vulkan_display || !rawHandle) return;
+    if (!ctx || !rawHandle) return;
+    std::lock_guard lk(ctx->bridge_mutex);
+    if (ctx->disp_service) {
+        ctx->disp_service->getSurface(false).forgetFlipImport(rawHandle);
+        ctx->disp_service->getSurface(true).forgetFlipImport(rawHandle);
+    }
+    if (!ctx->vulkan_display) return;
     ctx->vulkan_display->release(rawHandle);
 }
 
@@ -3188,10 +3522,10 @@ extern "C" bool android_display_flip_to(struct AndroidDisplayContext* ctx,
                                         AndroidDisplaySurface* surface, int64_t rawHandle,
                                         int* outCompletionFenceFd) {
     if (outCompletionFenceFd) *outCompletionFenceFd = -1;
-    if (!ctx || !surface || !rawHandle || !outCompletionFenceFd || !ctx->vulkan_display ||
-        !ctx->vulkanDisplayActive()) {
-        return false;
-    }
+    if (!ctx || !surface || !rawHandle || !outCompletionFenceFd) return false;
+    std::lock_guard lk(ctx->bridge_mutex);
+    if (!ctx->vulkan_display || !ctx->vulkanDisplayActive()) return false;
+    ctx->notePresent();
     auto ret = surface->flip(*ctx->vulkan_display, rawHandle);
     if (!ret.ok()) {
         ctx->errorf("Failed to flip imported buffer for surface %s: %s", surface->name().c_str(),
@@ -3325,6 +3659,45 @@ extern "C" struct AndroidH264Encoder* android_h264_enc_create(uint32_t width, ui
     auto ctx = std::make_unique<AndroidH264Encoder>();
     ctx->impl = std::move(session);
     return ctx.release();
+}
+
+// An encoder of `mime` with more said about it than android_h264_enc_create says (crosvm's
+// gpu_display/src/video_encoder.rs, EncoderConfig): the same session, so every other
+// android_h264_enc_* call takes what this returns.
+extern "C" struct AndroidH264Encoder* android_video_enc_create(
+        const char* mime, uint32_t width, uint32_t height, int32_t bitrate_bps, int32_t frame_rate,
+        int32_t iframe_interval_secs, int32_t profile, int64_t repeat_previous_frame_after_us,
+        int32_t max_bframes, bool low_latency, bool max_operating_rate) {
+    VideoEncoderOptions options;
+    if (mime && mime[0]) options.mime = mime;
+    options.profile = profile;
+    options.repeatPreviousFrameAfterUs = repeat_previous_frame_after_us;
+    options.maxBFrames = max_bframes;
+    options.lowLatency = low_latency;
+    options.maxOperatingRate = max_operating_rate;
+    auto session = H264EncoderSession::Open(width, height, bitrate_bps, frame_rate,
+                                            iframe_interval_secs, options);
+    if (!session) return nullptr;
+    auto ctx = std::make_unique<AndroidH264Encoder>();
+    ctx->impl = std::move(session);
+    return ctx.release();
+}
+
+// Retargets a running encoder's bitrate. False where the component refused.
+extern "C" bool android_video_enc_set_bitrate(struct AndroidH264Encoder* ctx, int32_t bitrate_bps) {
+    if (!ctx) return false;
+    return ctx->impl->setBitrate(bitrate_bps);
+}
+
+// The component's name, NUL-terminated, into `buf`. Returns its length as written, 0 for none.
+extern "C" size_t android_video_enc_get_name(struct AndroidH264Encoder* ctx, char* buf,
+                                             size_t size) {
+    if (!ctx || !buf || !size) return 0;
+    const std::string& name = ctx->impl->codecName();
+    const size_t copied = std::min(name.size(), size - 1);
+    memcpy(buf, name.data(), copied);
+    buf[copied] = '\0';
+    return copied;
 }
 
 extern "C" void android_h264_enc_destroy(struct AndroidH264Encoder* ctx) {
