@@ -3045,6 +3045,8 @@ public:
 
 class DisplayService : public BnCrosvmAndroidDisplayService {
 public:
+    std::atomic<uint32_t> scanoutRotation{0};
+
     DisplayService() = default;
     virtual ~DisplayService() = default;
 
@@ -3114,6 +3116,7 @@ public:
         // dpi/refreshRate aren't tracked here; the app only consumes width/height for letterboxing.
         _aidl_return->dpi = 0;
         _aidl_return->refreshRate = 0;
+        _aidl_return->rotation = static_cast<int32_t>(scanoutRotation.load());
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -3429,6 +3432,20 @@ extern "C" void post_android_surface_buffer(struct AndroidDisplayContext* ctx,
                     ret.error().message().c_str());
     }
     return;
+}
+
+extern "C" void set_android_scanout_rotation(AndroidDisplayContext* ctx, uint32_t rotation) {
+    if (ctx == nullptr || ctx->disp_service == nullptr) return;
+
+    static constexpr ANativeWindowTransform kTransforms[] = {
+        ANATIVEWINDOW_TRANSFORM_IDENTITY,
+        ANATIVEWINDOW_TRANSFORM_ROTATE_90,
+        ANATIVEWINDOW_TRANSFORM_ROTATE_180,
+        ANATIVEWINDOW_TRANSFORM_ROTATE_270,
+    };
+    if (ctx->disp_service->getSurface(false).setBufferTransform(kTransforms[rotation & 3]).ok()) {
+        ctx->disp_service->scanoutRotation.store(rotation);
+    }
 }
 
 extern "C" void set_android_surface_buffer_format(struct AndroidDisplayContext* ctx,
